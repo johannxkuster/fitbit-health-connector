@@ -688,7 +688,7 @@ async function logWater(env: any, props: any, args: any) {
 async function logFood(env: any, props: any, args: any) {
   const kcal = Number(args.calories_kcal);
   if (!(kcal >= 0)) throw new HealthApiError(`Некорректные калории: ${args.calories_kcal}`);
-  const nutrients = args.protein_g
+  const nutrients = args.protein_g != null
     ? [{ nutrient: "PROTEIN", quantity: { grams: Number(args.protein_g) } }]
     : undefined;
   const op = await createDataPoint(env, props, "nutrition-log", {
@@ -697,8 +697,8 @@ async function logFood(env: any, props: any, args: any) {
       foodDisplayName: String(args.name),
       mealType: args.meal_type || "ANYTIME",
       energy: { kcal },
-      ...(args.fat_g ? { totalFat: { grams: Number(args.fat_g) } } : {}),
-      ...(args.carbs_g ? { totalCarbohydrate: { grams: Number(args.carbs_g) } } : {}),
+      ...(args.fat_g != null ? { totalFat: { grams: Number(args.fat_g) } } : {}),
+      ...(args.carbs_g != null ? { totalCarbohydrate: { grams: Number(args.carbs_g) } } : {}),
       ...(nutrients ? { nutrients } : {}),
     },
   });
