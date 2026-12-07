@@ -193,3 +193,23 @@ test('run lock rejects concurrent invocation and tokens are not persisted',async
   assert.ok(!JSON.stringify(await s.get('lease')).includes('access-secret'));
   release();await first;assert.equal(await s.get('lease'),undefined);
 });
+
+test('record meal writes one diary row, dispatches only that meal, preserves zero macros on retry',async t=>{
+  const meal={name:'Example meal',datetime:'2026-12-01T12:00:00+03:00',meal_type:'LUNCH',calories_kcal:160,protein_g:0,fat_g:0,carbs_g:40};
+  assert.throws(()=>commandInput('log_food',JSON.stringify({...meal,protein_g:-1})));
+  const header=['Дата и время','Приём пищи','Блюдо','Бренд','ккал','Белки, г','Жиры, г','Углеводы, г','Источник','Статус Fitbit','Питательные вещества из архива','ID записи'];
+  const rows=[], cmds=[row]; let posts=0;
+  t.mock.method(Sheets.prototype,'init',async()=>{});
+  t.mock.method(Sheets.prototype,'read',async(tab,range)=>tab==='Commands'?structuredClone(cmds):range==='A1:L1'?[header]:range==='L2:L1000'?rows.map(r=>[r[11]]):structuredClone(rows));
+  t.mock.method(Sheets.prototype,'write',async(tab,range,values)=>{if(range.startsWith('J'))rows[0][9]=values[0][0];else rows.push(values[0]);});
+  t.mock.method(Sheets.prototype,'upsert',async(tab,newRows)=>cmds.push(...newRows));
+  t.mock.method(Sheets.prototype,'commandStatus',async(id,tool,raw,info)=>{cmds.find(r=>r[0]===id)[4]=info.status;});
+  t.mock.method(globalThis,'fetch',mockHealthFetch(async(url,init)=>{
+    const food=JSON.parse(init.body).nutritionLog;
+    assert.equal(food.foodDisplayName,meal.name);assert.equal(food.nutrients[0].quantity.grams,0);
+    assert.equal(food.totalFat.grams,0);posts++;return Response.json({done:false,name:'operations/mock'});
+  }));
+  const state=new SyncState({storage:storage()},env);
+  const first=await state.meal({meal,props},new Sheets(env,props)),again=await state.meal({meal,props},new Sheets(env,props));
+  assert.equal(first.status,'ACCEPTED');assert.deepEqual(again,first);assert.equal(posts,1);assert.equal(rows.length,1);assert.equal(cmds.length,2);assert.equal(rows[0][9],'ACCEPTED');
+});
