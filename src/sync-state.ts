@@ -3,19 +3,30 @@ import { Sheets } from './sheets';
 import { callTool } from './tools';
 
 export function commandInput(tool: string, raw: string) {
-  const field = ({log_weight:'weight_kg',log_body_fat:'percentage',log_water:'volume_ml'} as any)[tool];
-  if (!field || typeof raw !== 'string' || raw.length > 2048) throw new Error('INVALID_COMMAND');
+  if (typeof raw !== 'string' || raw.length > 2048) throw new Error('INVALID_COMMAND');
   let args:any;
   try { args = JSON.parse(raw); } catch { throw new Error('INVALID_COMMAND'); }
   if (!args || Array.isArray(args) || typeof args !== 'object' ||
-      Object.keys(args).some(k => ![field,'datetime'].includes(k))) throw new Error('INVALID_COMMAND');
-  const value = args[field];
-  const limit = tool==='log_weight' ? 500 : tool==='log_water' ? 10000 : 100;
-  if (typeof value !== 'number' || !Number.isFinite(value) || value<=0 || value>limit ||
-      (tool==='log_body_fat' && value===100)) throw new Error('INVALID_COMMAND');
-  if (typeof args.datetime !== 'string' ||
+      typeof args.datetime !== 'string' ||
       !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(args.datetime) ||
       !Number.isFinite(Date.parse(args.datetime))) throw new Error('INVALID_COMMAND');
+  if (tool === 'log_food') {
+    const allowed = ['name','meal_type','calories_kcal','protein_g','fat_g','carbs_g','datetime'];
+    if (Object.keys(args).some(k => !allowed.includes(k)) ||
+        typeof args.name !== 'string' || !args.name.trim() || args.name.length > 240 ||
+        !['BREAKFAST','LUNCH','DINNER','SNACK','ANYTIME'].includes(args.meal_type) ||
+        !Number.isFinite(args.calories_kcal) || args.calories_kcal < 0 ||
+        ['protein_g','fat_g','carbs_g'].some(k => k in args && (!Number.isFinite(args[k]) || args[k] < 0)))
+      throw new Error('INVALID_COMMAND');
+    return args;
+  }
+  const fields: Record<string,string> = {log_weight:'weight_kg',log_body_fat:'percentage',log_water:'volume_ml'};
+  const field = Object.hasOwn(fields,tool) ? fields[tool] : '';
+  if (!field || Object.keys(args).some(k => ![field,'datetime'].includes(k))) throw new Error('INVALID_COMMAND');
+  const value = args[field];
+  const limit = tool==='log_weight' ? 500 : tool==='log_water' ? 10000 : 100;
+  if (!Number.isFinite(value) || value<=0 || value>limit ||
+      (tool==='log_body_fat' && value===100)) throw new Error('INVALID_COMMAND');
   return args;
 }
 export function dateRange(start: string, end: string) {
@@ -57,10 +68,10 @@ export class SyncState {
     try {
       const path = new URL(request.url).pathname, body:any = await request.json();
       if (path.startsWith('/flow/')) return Response.json(await this.flow(path,body));
-      if (path!=='/sync') return new Response('Not found',{status:404});
+      if (path!=='/sync' && path!=='/meal') return new Response('Not found',{status:404});
       owner(this.env,body.props);
       if (this.env.SYNC_ENABLED!=='true') return Response.json({error:'SYNC_DISABLED'},{status:403});
-      dateRange(body.start_date,body.end_date);
+      if (path==='/sync') dateRange(body.start_date,body.end_date);
       const lease = randomToken();
       const acquired = await this.ctx.storage.transaction(async (tx:any) => {
         const active = await tx.get('lease');
@@ -68,13 +79,41 @@ export class SyncState {
         await tx.put('lease',{id:lease,expires:Date.now()+600000}); return true;
       });
       if (!acquired) return Response.json({error:'SYNC_BUSY'});
-      try { return Response.json(await this.run(body)); }
+      try { return Response.json(path==='/meal' ? await this.meal(body) : await this.run(body)); }
       finally {
         await this.ctx.storage.transaction(async (tx:any) => {
           if ((await tx.get('lease'))?.id===lease) await tx.delete('lease');
         });
       }
     } catch { return Response.json({error:'SYNC_FAILED'},{status:400}); }
+  }
+  async meal(body:any, sheets = new Sheets(this.env,body.props)) {
+    const args=commandInput('log_food', JSON.stringify(body.meal));
+    const raw=canonical(args);
+    const id='meal_'+await hash(raw);
+    await sheets.init();
+    const header=['Дата и время','Приём пищи','Блюдо','Бренд','ккал','Белки, г','Жиры, г','Углеводы, г','Источник','Статус Fitbit','Питательные вещества из архива','ID записи'];
+    if (JSON.stringify((await sheets.read('Питание','A1:L1'))[0])!==JSON.stringify(header))
+      throw new Error('SHEET_SCHEMA_MISMATCH');
+    const entries=await sheets.read('Питание','A2:L1000');
+    const matches=entries.flatMap((r,i)=>r[11]===id?[i+2]:[]);
+    if(matches.length>1) throw new Error('DUPLICATE_SHEET_KEY');
+    const index=matches[0] ?? entries.length+2;
+    if(index>1000) throw new Error('SHEET_CAPACITY_REACHED');
+    if(!matches.length) await sheets.write('Питание','A'+index+':L'+index,[[args.datetime,args.meal_type,args.name,'',args.calories_kcal,args.protein_g??'',args.fat_g??'',args.carbs_g??'','Чат','QUEUED','',id]]);
+    let row=(await sheets.read('Commands','A2:J1000')).find(r=>r[0]===id);
+    if(!row) {
+      row=[id,'log_food',raw,true];
+      await sheets.upsert('Commands',[row]);
+    }
+    if(row[1]!=='log_food'||row[2]!==raw||row[3]!==true) throw new Error('COMMAND_ROW_CHANGED');
+    await this.process(sheets,body.props,[row]);
+    const saved=(await sheets.read('Commands','A2:J1000')).find(r=>r[0]===id);
+    const latest=(await sheets.read('Питание','L2:L1000')).flatMap((r,i)=>r[0]===id?[i+2]:[]);
+    if(latest.length!==1) throw new Error('COMMAND_ROW_CHANGED');
+    const status=saved?.[4] || 'QUEUED';
+    await sheets.write('Питание','J'+latest[0],[[status]]);
+    return {id,status};
   }
   async process(sheets: Sheets, props: any, commands: any[][]) {
     const ids = new Set<string>();
